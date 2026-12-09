@@ -83,6 +83,159 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
+async function fetchODataAllPages(initialUrl, maxPages = 20) {
+  const all = [];
+  let nextUrl = initialUrl;
+  let pages = 0;
+
+  while (nextUrl && pages < maxPages) {
+    pages++;
+    const res = await fetch(nextUrl, {
+      method: "GET",
+      credentials: "include",
+      headers: { "Accept": "application/json" }
+    });
+
+    if (!res.ok) {
+      const errText = (await res.text().catch(() => "")) || ("HTTP " + res.status);
+      return {
+        ok: false,
+        status: res.status,
+        authRequired: res.status === 401 || res.status === 403,
+        error: errText,
+        value: []
+      };
+    }
+
+    const data = await res.json();
+    if (Array.isArray(data.value)) {
+      for (const it of data.value) all.push(it);
+    }
+    nextUrl = data["@odata.nextLink"] || data["odata.nextLink"] || null;
+  }
+
+  return { ok: true, status: 200, authRequired: false, error: "", value: all };
+}
+
+const ITEM_ODATA_ENDPOINTS = [
+  { set: "workflowItems", noField: "number", discField: "itemDiscGroup", catField: "itemCategoryCode" },
+  { set: "ItemCard", noField: "No", discField: "Item_Disc_Group", catField: "Item_Category_Code" },
+  { set: "AustraItem", noField: "number", discField: "itemDiscGroup", catField: "itemCategoryCode" }
+];
+const resolvedItemEndpointByEnv = new Map();
+
+async function fetchItemGroupsMap(env, itemNumbers) {
+  if (!itemNumbers || itemNumbers.length === 0) {
+    return { ok: true, itemInfo: {}, endpoint: "", error: "" };
+  }
+
+  const envKey = `${env.protocol}//${env.hostname}:${env.instance}:${env.company}`;
+
+  const candidates = [];
+  const cachedEp = resolvedItemEndpointByEnv.get(envKey);
+  if (cachedEp) candidates.push(cachedEp);
+  for (const ep of ITEM_ODATA_ENDPOINTS) {
+    if (!candidates.some(c => c.set === ep.set)) candidates.push(ep);
+  }
+
+  const itemBatches = [];
+  for (let i = 0; i < itemNumbers.length; i += 25) {
+    itemBatches.push(itemNumbers.slice(i, i + 25));
+  }
+
+  const fetchBatch = async (ep, batch) => {
+    try {
+      const orExpr = batch.map(n => `${ep.noField} eq '${String(n).replace(/'/g, "''")}'`).join(" or ");
+      const select = `${ep.noField},${ep.discField},${ep.catField}`;
+      const url = `${env.protocol}//${env.hostname}:7048/${env.instance}/ODataV4/Company('${encodeURIComponent(env.company)}')/${ep.set}?$filter=${encodeURIComponent(orExpr)}&$select=${select}`;
+      return await fetchODataAllPages(url, 5);
+    } catch (e) {
+      return {
+        ok: false,
+        status: 0,
+        authRequired: false,
+        error: String(e && e.message ? e.message : e),
+        value: []
+      };
+    }
+  };
+
+  const itemInfo = {};
+  const normalizeItems = (items, ep) => {
+    (items || []).forEach(it => {
+      if (!it) return;
+      const rawNo = it[ep.noField];
+      const key = String(rawNo == null ? "" : rawNo).toUpperCase();
+      if (!key) return;
+      itemInfo[key] = {
+        itemDiscGroup: it[ep.discField] || "",
+        itemCategoryCode: it[ep.catField] || ""
+      };
+    });
+  };
+
+  let chosenEp = null;
+  let firstBatchRes = null;
+  let lastError = "";
+
+  for (const ep of candidates) {
+    const batchRes = await fetchBatch(ep, itemBatches[0]);
+    if (batchRes.ok) {
+      chosenEp = ep;
+      firstBatchRes = batchRes;
+      break;
+    }
+    lastError = batchRes.error || ("HTTP " + batchRes.status);
+  }
+
+  if (!chosenEp || !firstBatchRes) {
+    resolvedItemEndpointByEnv.delete(envKey);
+    appendDebugLog({
+      timestamp: new Date().toISOString(),
+      step: "ODATA_ITEM_ENRICHMENT_FAILED",
+      error: lastError,
+      itemCount: itemNumbers.length
+    });
+    return {
+      ok: false,
+      itemInfo: {},
+      endpoint: "",
+      error: lastError || "Neviens BC preču OData serviss nav pieejams"
+    };
+  }
+
+  resolvedItemEndpointByEnv.set(envKey, chosenEp);
+  normalizeItems(firstBatchRes.value, chosenEp);
+
+  let partialError = "";
+  if (itemBatches.length > 1) {
+    const restBatches = itemBatches.slice(1);
+    const batchResults = await mapWithConcurrency(restBatches, 4, (batch) => fetchBatch(chosenEp, batch));
+    batchResults.forEach((r, idx) => {
+      if (r && r.ok) {
+        normalizeItems(r.value, chosenEp);
+      } else {
+        const err = (r && r.error) || ("HTTP " + (r ? r.status : "?"));
+        partialError = err;
+        appendDebugLog({
+          timestamp: new Date().toISOString(),
+          step: "ODATA_ITEM_ENRICHMENT_PARTIAL_FAILED",
+          endpoint: chosenEp.set,
+          batchIndex: idx + 1,
+          error: err
+        });
+      }
+    });
+  }
+
+  return {
+    ok: !partialError || Object.keys(itemInfo).length > 0,
+    itemInfo,
+    endpoint: chosenEp.set,
+    error: partialError
+  };
+}
+
 let logWriteQueue = Promise.resolve();
 function appendDebugLog(entry) {
   logWriteQueue = logWriteQueue.then(async () => {
@@ -402,14 +555,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           return;
         }
         const odataUrl = `${env.protocol}//${env.hostname}:7048/${env.instance}/ODataV4/Company('${encodeURIComponent(env.company)}')/salesDocumentLines?$filter=${encodeURIComponent("documentNumber eq '" + orderNo + "'")}`;
-        const res = await fetch(odataUrl, {
-          method: "GET",
-          credentials: "include",
-          headers: { "Accept": "application/json" }
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const lines = data.value || [];
+        const pageRes = await fetchODataAllPages(odataUrl, 20);
+        if (pageRes.ok) {
+          const lines = Array.isArray(pageRes.value) ? pageRes.value : [];
 
           const itemNumbers = Array.from(new Set(
             lines
@@ -417,50 +565,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               .map(r => String(r.number))
           ));
 
-          try {
-            const itemInfo = {};
-            const itemBatches = [];
-            for (let i = 0; i < itemNumbers.length; i += 25) {
-              itemBatches.push(itemNumbers.slice(i, i + 25));
-            }
-            await mapWithConcurrency(itemBatches, 4, async (batch) => {
-              const orExpr = batch.map(n => `number eq '${n.replace(/'/g, "''")}'`).join(" or ");
-              const itemUrl = `${env.protocol}//${env.hostname}:7048/${env.instance}/ODataV4/Company('${encodeURIComponent(env.company)}')/AustraItem?$filter=${encodeURIComponent(orExpr)}&$select=number,itemDiscGroup,itemCategoryCode`;
-              const itemRes = await fetch(itemUrl, {
-                method: "GET",
-                credentials: "include",
-                headers: { "Accept": "application/json" }
-              });
-              if (itemRes.ok) {
-                const itemData = await itemRes.json();
-                (itemData.value || []).forEach(it => {
-                  if (it && it.number) {
-                    itemInfo[String(it.number).toUpperCase()] = {
-                      itemDiscGroup: it.itemDiscGroup,
-                      itemCategoryCode: it.itemCategoryCode
-                    };
-                  }
-                });
-              }
-            });
-            lines.forEach(r => {
-              const info = itemInfo[String(r.number || "").toUpperCase()];
-              if (info) {
-                r.itemDiscGroup = info.itemDiscGroup || "";
-                r.itemCategoryCode = r.itemCategoryCode || info.itemCategoryCode || "";
-              }
-            });
-          } catch (e) {
-            // Ignorēt AustraItem papildināšanas kļūdas
-          }
+          const enrich = await fetchItemGroupsMap(env, itemNumbers);
 
-          sendResponse({ success: true, lines });
+          lines.forEach(r => {
+            const info = enrich.itemInfo[String(r.number || "").toUpperCase()];
+            if (info) {
+              r.itemDiscGroup = info.itemDiscGroup || "";
+              r.itemCategoryCode = r.itemCategoryCode || info.itemCategoryCode || "";
+            }
+          });
+
+          sendResponse({
+            success: true,
+            lines,
+            itemEnrichmentOk: enrich.ok,
+            itemEnrichmentError: enrich.error,
+            itemEndpoint: enrich.endpoint
+          });
         } else {
           sendResponse({
             success: false,
-            status: res.status,
-            authRequired: res.status === 401 || res.status === 403,
-            error: (await res.text()) || `HTTP ${res.status}`
+            status: pageRes.status,
+            authRequired: pageRes.authRequired,
+            error: pageRes.error
           });
         }
       } catch (err) {
@@ -484,22 +611,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         const baseUrl = `${env.protocol}//${env.hostname}:7048/${env.instance}/ODataV4/Company('${encodeURIComponent(env.company)}')/salesDocumentLines`;
         const getUrl = `${baseUrl}?$filter=${encodeURIComponent("documentNumber eq '" + orderNo + "'")}`;
-        const getRes = await fetch(getUrl, {
-          method: "GET",
-          credentials: "include",
-          headers: { "Accept": "application/json" }
-        });
+        const getRes = await fetchODataAllPages(getUrl, 20);
         if (!getRes.ok) {
           sendResponse({
             success: false,
             status: getRes.status,
-            authRequired: getRes.status === 401 || getRes.status === 403,
-            error: (await getRes.text()) || `HTTP ${getRes.status}`
+            authRequired: getRes.authRequired,
+            error: getRes.error || ("HTTP " + getRes.status)
           });
           return;
         }
-        const getData = await getRes.json();
-        const serverLines = getData.value || [];
+        const serverLines = Array.isArray(getRes.value) ? getRes.value : [];
 
         let updatedCount = 0;
         const failedIds = [];

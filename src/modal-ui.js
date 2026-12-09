@@ -334,6 +334,9 @@
         if (!hasDiscCol) {
           banner.innerHTML = "⚠️ <strong>Pasūtījuma tabulā netika atrasta kolonna \"Rindas atlaides %\" (Line Discount %).</strong> Bez tās nevar nolasīt esošās atlaides. Lūdzu, pievienojiet to: nospiediet <strong>Settings (zobrats) ⚙️ → Personalizēt → + Lauks</strong> un atzīmējiet <em>Rindas atlaides %</em> Business Central pasūtījuma rindu skatā.";
           banner.style.display = "block";
+        } else if (hasGroupRules && curLines.odataLoaded && curLines.itemEnrichmentOk === false) {
+          banner.innerHTML = `⚠️ <strong>Neizdevās nolasīt preču atlaižu grupas no BC OData (${escapeHtml(curLines.itemEnrichmentError || "HTTP kļūda")}).</strong> Grupu atlaides var netikt piemērotas. Pārbaudiet BC Tīmekļa pakalpojumus (workflowItems / ItemCard) vai pievienojiet grupas kolonnu pasūtījuma skatā.`;
+          banner.style.display = "block";
         } else if (hasGroupRules && !hasGrpCol) {
           banner.innerHTML = "⚠️ <strong>Klientam ir preču atlaižu grupas, bet pasūtījuma rindās nav atrasta grupas koda kolonna</strong> (Apakšgrupas kods / Preces atlaides grupa / ShortcutDimCode6). Lūdzu, pievienojiet to: <strong>Settings (zobrats) ⚙️ → Personalizēt → + Lauks</strong>, lai grupu atlaides varētu sasaistīt ar rindām.";
           banner.style.display = "block";
@@ -603,6 +606,10 @@
             await Promise.all(tasks);
             if (BCM.state.activeModal !== modal) return;
 
+            if (odataRes && !odataRes.success && !odataRes.authRequired) {
+              bcmLog("ODATA_GET_ORDER_LINES_FAILED", { orderNo: headerInfo.orderNo, status: odataRes.status, error: odataRes.error });
+            }
+
             if (odataRes && odataRes.success && Array.isArray(odataRes.lines) && odataRes.lines.length > 0) {
               const odataItems = odataRes.lines.filter((r) => r.type === "Item" && r.number);
               if (odataItems.length > 0) {
@@ -631,7 +638,9 @@
                     }
                     domLine.itemCategoryCode = oRow.itemCategoryCode || domLine.itemCategoryCode || "";
                     domLine.uom = domLine.uom || oRow.unitOfMeasureCode || oRow.unitOfMeasure || "";
-                    domLine.currentDiscount = Number(oRow.lineDiscountPercent) || domLine.currentDiscount || 0;
+                    domLine.currentDiscount = (typeof oRow.lineDiscountPercent === "number")
+                      ? oRow.lineDiscountPercent
+                      : (domLine.currentDiscount || 0);
                     odataEnriched.push(domLine);
                   } else {
                     odataEnriched.push({
@@ -662,7 +671,9 @@
                   rawLines.push(l);
                 });
                 rawLines.hasDiscountColumn = true;
-                rawLines.hasGroupColumn = true;
+                rawLines.itemEnrichmentOk = odataRes.itemEnrichmentOk !== false;
+                rawLines.itemEnrichmentError = odataRes.itemEnrichmentError || "";
+                rawLines.hasGroupColumn = Boolean(rawLines.itemEnrichmentOk || rawLines.hasGroupColumn);
                 rawLines.odataLoaded = true;
               }
             }
@@ -673,6 +684,8 @@
             lines.odataLoaded = rawLines.odataLoaded;
             lines.hasDiscountColumn = rawLines.hasDiscountColumn;
             lines.hasGroupColumn = rawLines.hasGroupColumn;
+            lines.itemEnrichmentOk = rawLines.itemEnrichmentOk;
+            lines.itemEnrichmentError = rawLines.itemEnrichmentError;
 
             const pill = modal.querySelector("#bcm-cached-rules-pill");
             if (pill) {
@@ -685,7 +698,7 @@
             bindDiscountInputs();
             attachReloadListener();
             updateModalSummaryAndButton(false);
-            if (!lines.odataLoaded) updateColumnWarnings(lines, true);
+            updateColumnWarnings(lines, true);
           } catch (e) {
             console.warn("[BC Atlaižu Helperis] Fona OData ielādes kļūda:", e);
             updateModalSummaryAndButton(false);
