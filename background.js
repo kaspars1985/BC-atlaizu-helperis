@@ -25,6 +25,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
   // Pēc pārlādes pārbaudām, vai diska versija sakrīt ar darbojošos
   checkAppliedUpdate(true);
+  reloadBcTabsIfPending();
 });
 
 function parseBcEnvFromUrl(url) {
@@ -859,28 +860,36 @@ function isBcTabUrl(url) {
   return u.includes(":8443") || u.includes(":7048") || u.includes(":7047") || u.includes("page=") || /businesscentral/i.test(u);
 }
 
-async function applyPendingUpdate(reloadBcTabs = true) {
-  const tabsToReload = [];
-  if (reloadBcTabs) {
-    try {
-      const tabs = await chrome.tabs.query({});
-      (tabs || []).forEach(t => {
-        if (t && t.id != null && isBcTabUrl(t.url)) tabsToReload.push(t.id);
-      });
-    } catch (e) {}
-  }
+let reloadPendingChecked = false;
+async function reloadBcTabsIfPending() {
+  if (reloadPendingChecked) return;
+  reloadPendingChecked = true;
+  try {
+    const stored = await chrome.storage.local.get(["bcm_reload_bc_tabs_after_update"]);
+    if (!stored.bcm_reload_bc_tabs_after_update) return;
+    await chrome.storage.local.remove("bcm_reload_bc_tabs_after_update").catch(() => {});
+    const tabs = await chrome.tabs.query({});
+    for (const t of (tabs || [])) {
+      if (t && t.id != null && isBcTabUrl(t.url)) {
+        try { chrome.tabs.reload(t.id); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
 
+async function applyPendingUpdate(reloadBcTabs = true) {
   await chrome.storage.local.remove("bcm_pending_update").catch(() => {});
 
-  // Vispirms pārlādējam BC cilnes (tās saņems jauno content.js), tad paplašinājumu
-  for (const tabId of tabsToReload) {
-    try { chrome.tabs.reload(tabId); } catch (e) {}
+  if (reloadBcTabs) {
+    await chrome.storage.local.set({ bcm_reload_bc_tabs_after_update: true }).catch(() => {});
   }
+
+  // Pārlādējam paplašinājumu; BC cilnes tiks pārlādētas pēc jaunā service worker starta (reloadBcTabsIfPending)
   setTimeout(() => {
     try { chrome.runtime.reload(); } catch (e) {}
-  }, 800);
+  }, 150);
 
-  return { success: true, reloadedTabs: tabsToReload.length };
+  return { success: true, reloadedTabs: 0, deferredReload: !!reloadBcTabs };
 }
 
 async function refreshActionBadge() {
@@ -906,19 +915,47 @@ chrome.runtime.onStartup.addListener(() => {
   checkAppliedUpdate(true);
 });
 
-// Service worker startā (ikreiz, kad pamostas) pārbaudām diska versiju
+// Service worker startā (ikreiz, kad pamostas) pārbaudām diska versiju un atlikto cilņu pārlādi
 checkAppliedUpdate(false);
+reloadBcTabsIfPending();
 
 // Atver modālo logu aktīvajā cilnē uzklikšķinot uz rīkjoslas ikonas vai nospiežot Alt+D
 function triggerOpenModal(tab) {
-  if (tab && tab.id) {
-    chrome.tabs.sendMessage(tab.id, { action: "OPEN_DISCOUNT_MODAL" }, () => {
-      if (chrome.runtime.lastError) {}
+  if (!tab || tab.id == null) return;
+
+  const sendOpen = (allowRetry) => {
+    chrome.tabs.sendMessage(tab.id, { action: "OPEN_DISCOUNT_MODAL" }, { frameId: 0 }, () => {
+      const err = chrome.runtime.lastError;
+      if (!err) return;
+      if (!allowRetry) return;
+      if (!tab.url || !/^https?:\/\//i.test(tab.url)) return;
+
+      const manifest = chrome.runtime.getManifest();
+      const jsFiles = (manifest.content_scripts && manifest.content_scripts[0] && manifest.content_scripts[0].js) || [];
+      if (!jsFiles.length || !chrome.scripting) return;
+
+      Promise.all([
+        chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: ["styles.css"] }).catch(() => {}),
+        chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: jsFiles })
+      ]).then(() => {
+        chrome.tabs.sendMessage(tab.id, { action: "OPEN_DISCOUNT_MODAL" }, { frameId: 0 }, () => {
+          if (chrome.runtime.lastError) {
+            setTimeout(() => {
+              chrome.tabs.sendMessage(tab.id, { action: "OPEN_DISCOUNT_MODAL" }, { frameId: 0 }, () => {
+                void chrome.runtime.lastError;
+              });
+            }, 150);
+          }
+        });
+      }).catch(() => {});
     });
-    // Pārbaudām atjauninājumus fonā pie katras modāļa atvēršanas
-    checkVersionUpdate(false);
-    checkAppliedUpdate(false);
-  }
+  };
+
+  sendOpen(true);
+
+  // Pārbaudām atjauninājumus fonā pie katras modāļa atvēršanas
+  checkVersionUpdate(false);
+  checkAppliedUpdate(false);
 }
 
 chrome.action.onClicked.addListener(triggerOpenModal);

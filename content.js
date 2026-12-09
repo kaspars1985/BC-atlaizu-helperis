@@ -116,6 +116,7 @@
     if (window !== window.top) return;
 
     bcmLog("INIT", { userAgent: navigator.userAgent });
+    setupMessageListener();
     try {
       chrome.runtime.sendMessage({ action: "INJECT_STYLES" }, () => {
         void chrome.runtime.lastError;
@@ -123,7 +124,6 @@
     } catch (e) {}
 
     await cleanupLegacySeeds();
-    setupMessageListener();
     setupMutationObserver();
     checkAndInjectUI();
   }
